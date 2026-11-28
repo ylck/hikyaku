@@ -98,6 +98,7 @@ type sample struct {
 // standby until their slot has a replacement.
 type pool struct {
 	server   string
+	downlink string
 	psk      []byte
 	mu       sync.Mutex
 	carriers []*carrier
@@ -108,7 +109,11 @@ type pool struct {
 }
 
 func newPool(server string, psk []byte, carriers int) *pool {
-	return &pool{server: server, psk: psk, carriers: make([]*carrier, carriers), changed: make(chan struct{})}
+	return newSplitPool(server, "", psk, carriers)
+}
+
+func newSplitPool(server, downlink string, psk []byte, carriers int) *pool {
+	return &pool{server: server, downlink: downlink, psk: psk, carriers: make([]*carrier, carriers), changed: make(chan struct{})}
 }
 
 // warm opens the first carrier before any request, so one that arrives a round trip
@@ -220,20 +225,59 @@ func (p *pool) replaced(slot int) bool {
 }
 
 func (p *pool) dial() (*carrier, error) {
-	conn, err := net.DialTimeout("tcp", p.server, dialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	pc, err := proxy.ClientHandshake(conn, p.psk)
-	if err != nil {
-		conn.Close()
-		return nil, err
+	var pc *proxy.Conn
+	if p.downlink == "" {
+		conn, err := net.DialTimeout("tcp", p.server, dialTimeout)
+		if err != nil {
+			return nil, err
+		}
+		pc, err = proxy.ClientHandshake(conn, p.psk)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+	} else {
+		type dialRes struct {
+			conn net.Conn
+			err  error
+		}
+		upCh := make(chan dialRes, 1)
+		downCh := make(chan dialRes, 1)
+		go func() {
+			conn, err := net.DialTimeout("tcp", p.server, dialTimeout)
+			upCh <- dialRes{conn, err}
+		}()
+		go func() {
+			conn, err := net.DialTimeout("tcp", p.downlink, dialTimeout)
+			downCh <- dialRes{conn, err}
+		}()
+		up := <-upCh
+		down := <-downCh
+		if up.err != nil || down.err != nil {
+			if up.conn != nil {
+				up.conn.Close()
+			}
+			if down.conn != nil {
+				down.conn.Close()
+			}
+			if up.err != nil {
+				return nil, up.err
+			}
+			return nil, down.err
+		}
+		var err error
+		pc, err = proxy.ClientSplitHandshake(up.conn, down.conn, p.psk)
+		if err != nil {
+			up.conn.Close()
+			down.conn.Close()
+			return nil, err
+		}
 	}
 	c := &carrier{conn: pc, pings: make(map[uint32]ping), pingNow: make(chan bool, 1)}
 	pc.OnControl(c.control)
 	session, err := smux.Client(pc, proxy.MuxConfig())
 	if err != nil {
-		conn.Close()
+		pc.Close()
 		return nil, err
 	}
 	c.session, c.ready = session, time.Now()

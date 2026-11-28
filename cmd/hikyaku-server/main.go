@@ -111,27 +111,40 @@ func goAway() {
 func serve(ln net.Listener, psk []byte, out *outbound) error {
 	ln = proxy.KeepAccepting(ln)
 	replay := proxy.NewReplayFilter()
+	hub := proxy.NewSplitHub()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go serveCarrier(conn, psk, replay, out)
+		go serveCarrier(conn, psk, replay, hub, out)
 	}
 }
 
-func serveCarrier(conn net.Conn, psk []byte, replay *proxy.ReplayFilter, out *outbound) {
-	defer conn.Close()
+func serveCarrier(conn net.Conn, psk []byte, replay *proxy.ReplayFilter, hub *proxy.SplitHub, out *outbound) {
+	closeConn := true
+	defer func() {
+		if closeConn {
+			conn.Close()
+		}
+	}()
 	if err := proxy.TuneCarrier(conn); err != nil {
 		log.Printf("carrier %s: %v", conn.RemoteAddr(), err)
 	}
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	c, err := proxy.ServerHandshake(conn, psk, replay)
+	c, err := proxy.ServerAccept(conn, psk, replay, hub, handshakeTimeout)
 	if err != nil {
 		log.Printf("carrier %s: handshake: %v", conn.RemoteAddr(), err)
 		return
 	}
-	conn.SetDeadline(time.Time{})
+	if c == nil {
+		// Split downlink handed off to its paired uplink carrier, which owns closing it.
+		closeConn = false
+		return
+	}
+	closeConn = false
+	defer c.Close()
+	c.SetDeadline(time.Time{})
 	pongs := make(chan []byte, 8)
 	streams := newStreams()
 	c.OnControl(func(cmd byte, body []byte) {

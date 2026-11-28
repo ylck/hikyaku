@@ -220,18 +220,44 @@ type Conn struct {
 // can follow in the same flight. The server's acknowledgement is checked on the
 // first Read; until then the PSK is unconfirmed.
 func ClientHandshake(conn net.Conn, psk []byte) (*Conn, error) {
-	c := newConn(conn)
-	c.r = bufio.NewReaderSize(conn, readBuffer)
+	return ClientHandshakeTLS(conn, psk, "")
+}
+
+// ClientHandshakeTLS behaves like ClientHandshake, optionally wrapping the carrier
+// in a synthetic TLS 1.3 ClientHello/ServerHello and ApplicationData record stream
+// when tlsSNI is non-empty.
+func ClientHandshakeTLS(conn net.Conn, psk []byte, tlsSNI string) (*Conn, error) {
+	clientSalt := make([]byte, saltSize)
+	rand.Read(clientSalt)
+	seal, err := newAEAD(psk, clientSalt, "hikyaku c2s")
+	if err != nil {
+		return nil, err
+	}
+	var nonce [12]byte
+	helloBytes, nextNonce := sealHello(seal, nonce, helloVersion)
+
+	wireConn := conn
+	if tlsSNI != "" {
+		pkt := buildTLSClientHello(tlsSNI, clientSalt, helloBytes)
+		if _, err := conn.Write(pkt); err != nil {
+			return nil, err
+		}
+		wireConn = newTLSClientConn(conn)
+	} else {
+		buf := make([]byte, 0, len(clientSalt)+len(helloBytes))
+		buf = append(buf, clientSalt...)
+		buf = append(buf, helloBytes...)
+		if _, err := conn.Write(buf); err != nil {
+			return nil, err
+		}
+	}
+
+	c := newConn(wireConn)
+	c.r = bufio.NewReaderSize(wireConn, readBuffer)
 	c.psk = psk
-	c.clientSalt = make([]byte, saltSize)
-	rand.Read(c.clientSalt)
-	var err error
-	if c.seal, err = newAEAD(psk, c.clientSalt, "hikyaku c2s"); err != nil {
-		return nil, err
-	}
-	if err := c.writeWithPrefix(c.clientSalt, []byte{helloVersion}, 0); err != nil {
-		return nil, err
-	}
+	c.clientSalt = clientSalt
+	c.seal = seal
+	c.sealNonce = nextNonce
 	return c, nil
 }
 
@@ -239,39 +265,71 @@ func ClientHandshake(conn net.Conn, psk []byte) (*Conn, error) {
 // keeping the exact encrypted chunk and smux framing while separating write (upConn)
 // and read (downConn) paths.
 func ClientSplitHandshake(upConn, downConn net.Conn, psk []byte) (*Conn, error) {
-	c := newSplitConn(upConn, downConn)
-	c.r = bufio.NewReaderSize(downConn, readBuffer)
-	c.psk = psk
-	c.clientSalt = make([]byte, saltSize)
-	rand.Read(c.clientSalt)
-	var err error
-	if c.seal, err = newAEAD(psk, c.clientSalt, "hikyaku c2s"); err != nil {
-		return nil, err
-	}
-	downSeal, err := newAEAD(psk, c.clientSalt, "hikyaku down")
+	return ClientSplitHandshakeTLS(upConn, downConn, psk, "")
+}
+
+// ClientSplitHandshakeTLS behaves like ClientSplitHandshake, optionally wrapping both
+// half-connections in TLS 1.3 record framing when tlsSNI is non-empty.
+func ClientSplitHandshakeTLS(upConn, downConn net.Conn, psk []byte, tlsSNI string) (*Conn, error) {
+	clientSalt := make([]byte, saltSize)
+	rand.Read(clientSalt)
+	seal, err := newAEAD(psk, clientSalt, "hikyaku c2s")
 	if err != nil {
 		return nil, err
 	}
-	if err := c.writeWithPrefix(c.clientSalt, []byte{helloSplitUp}, 0); err != nil {
+	downSeal, err := newAEAD(psk, clientSalt, "hikyaku down")
+	if err != nil {
 		return nil, err
 	}
-	if err := writeSplitDownHello(downConn, downSeal, c.clientSalt); err != nil {
-		return nil, err
+
+	var nonce [12]byte
+	upHello, nextNonce := sealHello(seal, nonce, helloSplitUp)
+	var downNonce [12]byte
+	downHello, _ := sealHello(downSeal, downNonce, helloSplitDown)
+
+	wireUp, wireDown := upConn, downConn
+	if tlsSNI != "" {
+		if _, err := upConn.Write(buildTLSClientHello(tlsSNI, clientSalt, upHello)); err != nil {
+			return nil, err
+		}
+		if _, err := downConn.Write(buildTLSClientHello(tlsSNI, clientSalt, downHello)); err != nil {
+			return nil, err
+		}
+		wireUp = newTLSClientConn(upConn)
+		wireDown = newTLSClientConn(downConn)
+	} else {
+		upBuf := make([]byte, 0, len(clientSalt)+len(upHello))
+		upBuf = append(upBuf, clientSalt...)
+		upBuf = append(upBuf, upHello...)
+		if _, err := upConn.Write(upBuf); err != nil {
+			return nil, err
+		}
+		downBuf := make([]byte, 0, len(clientSalt)+len(downHello))
+		downBuf = append(downBuf, clientSalt...)
+		downBuf = append(downBuf, downHello...)
+		if _, err := downConn.Write(downBuf); err != nil {
+			return nil, err
+		}
 	}
+
+	c := newSplitConn(wireUp, wireDown)
+	c.r = bufio.NewReaderSize(wireDown, readBuffer)
+	c.psk = psk
+	c.clientSalt = clientSalt
+	c.seal = seal
+	c.sealNonce = nextNonce
 	return c, nil
 }
 
-func writeSplitDownHello(downConn net.Conn, seal cipher.AEAD, clientSalt []byte) error {
-	var nonce [12]byte
+func sealHello(seal cipher.AEAD, nonce [12]byte, hello byte) ([]byte, [12]byte) {
 	var wlen [2]byte
 	binary.BigEndian.PutUint16(wlen[:], 1)
-	buf := make([]byte, 0, len(clientSalt)+2+seal.Overhead()+1+seal.Overhead())
-	buf = append(buf, clientSalt...)
+	buf := make([]byte, 0, 2+seal.Overhead()+1+seal.Overhead())
 	buf = seal.Seal(buf, nonce[:], wlen[:], nil)
 	increment(&nonce)
-	buf = seal.Seal(buf, nonce[:], []byte{helloSplitDown}, nil)
-	_, err := downConn.Write(buf)
-	return err
+	buf = seal.Seal(buf, nonce[:], []byte{hello}, nil)
+	increment(&nonce)
+	return buf, nonce
 }
 
 func ServerHandshake(conn net.Conn, psk []byte, replay *ReplayFilter) (*Conn, error) {
@@ -282,22 +340,62 @@ func ServerHandshake(conn net.Conn, psk []byte, replay *ReplayFilter) (*Conn, er
 // carriers. For a split downlink half that was handed off to its uplink carrier, it
 // returns (nil, nil), and the caller must leave conn open for the paired Conn.
 func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub, pairTimeout time.Duration) (*Conn, error) {
-	clientSalt := make([]byte, saltSize)
-	if _, err := io.ReadFull(conn, clientSalt); err != nil {
+	var head [6]byte
+	if _, err := io.ReadFull(conn, head[:]); err != nil {
 		return nil, err
 	}
-	c2sOpen, err := newAEAD(psk, clientSalt, "hikyaku c2s")
-	if err != nil {
-		return nil, err
-	}
-	overhead := c2sOpen.Overhead()
-	header := make([]byte, 2+overhead)
-	if _, err := io.ReadFull(conn, header); err != nil {
-		return nil, fmt.Errorf("read client hello: %w", err)
-	}
-	payload := make([]byte, 1+overhead)
-	if _, err := io.ReadFull(conn, payload); err != nil {
-		return nil, fmt.Errorf("read client hello: %w", err)
+
+	var (
+		clientSalt []byte
+		header     []byte
+		payload    []byte
+		wireConn   net.Conn
+		c2sOpen    cipher.AEAD
+		err        error
+	)
+
+	if isTLSClientHelloPrefix(head[:]) {
+		var sessionID [saltSize]byte
+		var keyShare []byte
+		clientSalt, sessionID, keyShare, err = readTLSClientHello(conn, head[:])
+		if err != nil {
+			return nil, err
+		}
+		c2sOpen, err = newAEAD(psk, clientSalt, "hikyaku c2s")
+		if err != nil {
+			return nil, err
+		}
+		overhead := c2sOpen.Overhead()
+		need := 2 + overhead + 1 + overhead
+		if saltSize+len(keyShare) < need {
+			return nil, fmt.Errorf("read client hello: %w", errInvalidTLS)
+		}
+		rawHello := make([]byte, 0, saltSize+len(keyShare))
+		rawHello = append(rawHello, sessionID[:]...)
+		rawHello = append(rawHello, keyShare...)
+		header = rawHello[:2+overhead]
+		payload = rawHello[2+overhead : need]
+		wireConn = newTLSServerConn(conn, sessionID)
+	} else {
+		rawConn := &prefixConn{Conn: conn, prefix: head[:]}
+		clientSalt = make([]byte, saltSize)
+		if _, err := io.ReadFull(rawConn, clientSalt); err != nil {
+			return nil, err
+		}
+		c2sOpen, err = newAEAD(psk, clientSalt, "hikyaku c2s")
+		if err != nil {
+			return nil, err
+		}
+		overhead := c2sOpen.Overhead()
+		header = make([]byte, 2+overhead)
+		if _, err := io.ReadFull(rawConn, header); err != nil {
+			return nil, fmt.Errorf("read client hello: %w", err)
+		}
+		payload = make([]byte, 1+overhead)
+		if _, err := io.ReadFull(rawConn, payload); err != nil {
+			return nil, fmt.Errorf("read client hello: %w", err)
+		}
+		wireConn = conn
 	}
 
 	hello, c2sNonce, c2sErr := decryptHello(c2sOpen, header, payload)
@@ -316,11 +414,11 @@ func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub
 				return nil, err
 			}
 			downConn.SetDeadline(time.Time{})
-			conn.SetDeadline(time.Time{})
-			c := newSplitConn(downConn, conn)
+			wireConn.SetDeadline(time.Time{})
+			c := newSplitConn(downConn, wireConn)
 			c.open = c2sOpen
 			c.openNonce = c2sNonce
-			c.r = bufio.NewReaderSize(conn, readBuffer)
+			c.r = bufio.NewReaderSize(wireConn, readBuffer)
 			serverSalt := make([]byte, saltSize)
 			rand.Read(serverSalt)
 			if c.seal, err = newAEAD(psk, append(serverSalt, clientSalt...), "hikyaku s2c"); err != nil {
@@ -334,10 +432,10 @@ func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub
 			return c, nil
 		}
 
-		c := newConn(conn)
+		c := newConn(wireConn)
 		c.open = c2sOpen
 		c.openNonce = c2sNonce
-		c.r = bufio.NewReaderSize(conn, readBuffer)
+		c.r = bufio.NewReaderSize(wireConn, readBuffer)
 		version := min(hello, helloVersion)
 		serverSalt := make([]byte, saltSize)
 		rand.Read(serverSalt)
@@ -357,7 +455,7 @@ func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub
 			if downErr == nil && downHello == helloSplitDown {
 				var saltKey [saltSize]byte
 				copy(saltKey[:], clientSalt)
-				if err := hub.pairDown(saltKey, conn, replay, pairTimeout); err != nil {
+				if err := hub.pairDown(saltKey, wireConn, replay, pairTimeout); err != nil {
 					return nil, err
 				}
 				return nil, nil

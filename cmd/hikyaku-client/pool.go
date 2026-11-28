@@ -99,6 +99,7 @@ type sample struct {
 type pool struct {
 	server   string
 	downlink string
+	tlsSNI   string
 	psk      []byte
 	mu       sync.Mutex
 	carriers []*carrier
@@ -109,11 +110,15 @@ type pool struct {
 }
 
 func newPool(server string, psk []byte, carriers int) *pool {
-	return newSplitPool(server, "", psk, carriers)
+	return newSplitTLSPool(server, "", psk, carriers, "")
 }
 
 func newSplitPool(server, downlink string, psk []byte, carriers int) *pool {
-	return &pool{server: server, downlink: downlink, psk: psk, carriers: make([]*carrier, carriers), changed: make(chan struct{})}
+	return newSplitTLSPool(server, downlink, psk, carriers, "")
+}
+
+func newSplitTLSPool(server, downlink string, psk []byte, carriers int, tlsSNI string) *pool {
+	return &pool{server: server, downlink: downlink, tlsSNI: tlsSNI, psk: psk, carriers: make([]*carrier, carriers), changed: make(chan struct{})}
 }
 
 // warm opens the first carrier before any request, so one that arrives a round trip
@@ -231,7 +236,7 @@ func (p *pool) dial() (*carrier, error) {
 		if err != nil {
 			return nil, err
 		}
-		pc, err = proxy.ClientHandshake(conn, p.psk)
+		pc, err = proxy.ClientHandshakeTLS(conn, p.psk, p.tlsSNI)
 		if err != nil {
 			conn.Close()
 			return nil, err
@@ -266,7 +271,7 @@ func (p *pool) dial() (*carrier, error) {
 			return nil, down.err
 		}
 		var err error
-		pc, err = proxy.ClientSplitHandshake(up.conn, down.conn, p.psk)
+		pc, err = proxy.ClientSplitHandshakeTLS(up.conn, down.conn, p.psk, p.tlsSNI)
 		if err != nil {
 			up.conn.Close()
 			down.conn.Close()

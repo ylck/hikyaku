@@ -56,7 +56,6 @@ type tlsRecordConn struct {
 	needSrvHello    bool
 	needClientCCS   bool
 	clientSessionID [saltSize]byte
-	writeBuf        []byte
 }
 
 func newTLSClientConn(conn net.Conn) *tlsRecordConn {
@@ -107,21 +106,28 @@ func (c *tlsRecordConn) Read(b []byte) (int, error) {
 		if recLen == 0 || recLen > tlsMaxRecordPayload+256 {
 			return 0, fmt.Errorf("%w: record length %d", errInvalidTLS, recLen)
 		}
-		if cap(c.readBuf) < recLen {
-			c.readBuf = make([]byte, recLen)
-		}
-		payload := c.readBuf[:recLen]
-		if _, err := io.ReadFull(c.Conn, payload); err != nil {
-			return 0, err
-		}
 		switch hdr[0] {
 		case tlsRecordChangeSpec:
+			if _, err := io.CopyN(io.Discard, c.Conn, int64(recLen)); err != nil {
+				return 0, err
+			}
 			continue
 		case tlsRecordAppData:
-			n := copy(b, payload)
-			if n < len(payload) {
-				c.readPending = append(c.readPending[:0], payload[n:]...)
+			if recLen <= len(b) {
+				if _, err := io.ReadFull(c.Conn, b[:recLen]); err != nil {
+					return 0, err
+				}
+				return recLen, nil
 			}
+			if cap(c.readBuf) < recLen {
+				c.readBuf = make([]byte, recLen)
+			}
+			payload := c.readBuf[:recLen]
+			if _, err := io.ReadFull(c.Conn, payload); err != nil {
+				return 0, err
+			}
+			n := copy(b, payload)
+			c.readPending = append(c.readPending[:0], payload[n:]...)
 			return n, nil
 		default:
 			return 0, fmt.Errorf("%w: unexpected record type 0x%02x", errInvalidTLS, hdr[0])
@@ -134,34 +140,46 @@ func (c *tlsRecordConn) Write(p []byte) (int, error) {
 	defer c.wmu.Unlock()
 
 	total := len(p)
-	c.writeBuf = c.writeBuf[:0]
+	var stackBufs [12][]byte
+	bufs := net.Buffers(stackBufs[:0])
 
 	if c.needClientCCS {
 		c.needClientCCS = false
-		c.writeBuf = append(c.writeBuf, tlsChangeCipherSpec...)
+		bufs = append(bufs, tlsChangeCipherSpec)
 	}
 
+	var srvHelloStack [192]byte
 	if c.needSrvHello {
 		if len(p) < saltSize {
 			return 0, fmt.Errorf("%w: missing server salt", errInvalidTLS)
 		}
 		c.needSrvHello = false
-		c.writeBuf = appendTLSServerHello(c.writeBuf, p[:saltSize], c.clientSessionID[:])
-		c.writeBuf = append(c.writeBuf, tlsChangeCipherSpec...)
+		sh := appendTLSServerHello(srvHelloStack[:0], p[:saltSize], c.clientSessionID[:])
+		sh = append(sh, tlsChangeCipherSpec...)
+		bufs = append(bufs, sh)
 		p = p[saltSize:]
 	}
 
+	var hdrStack [4][5]byte
+	hdrIdx := 0
 	for len(p) > 0 {
 		n := min(len(p), tlsMaxRecordPayload)
-		c.writeBuf = append(c.writeBuf, tlsRecordAppData, 0x03, 0x03, byte(n>>8), byte(n))
-		c.writeBuf = append(c.writeBuf, p[:n]...)
+		var hdr []byte
+		if hdrIdx < len(hdrStack) {
+			hdr = hdrStack[hdrIdx][:]
+			hdrIdx++
+		} else {
+			hdr = make([]byte, 5)
+		}
+		hdr[0], hdr[1], hdr[2], hdr[3], hdr[4] = tlsRecordAppData, 0x03, 0x03, byte(n>>8), byte(n)
+		bufs = append(bufs, hdr, p[:n])
 		p = p[n:]
 	}
 
-	if len(c.writeBuf) == 0 {
+	if len(bufs) == 0 {
 		return total, nil
 	}
-	if _, err := c.Conn.Write(c.writeBuf); err != nil {
+	if _, err := bufs.WriteTo(c.Conn); err != nil {
 		return 0, err
 	}
 	return total, nil

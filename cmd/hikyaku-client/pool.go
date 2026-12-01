@@ -236,6 +236,7 @@ func (p *pool) dial() (*carrier, error) {
 		if err != nil {
 			return nil, err
 		}
+		_ = proxy.TuneCarrier(conn)
 		pc, err = proxy.ClientHandshakeTLS(conn, p.psk, p.tlsSNI)
 		if err != nil {
 			conn.Close()
@@ -270,6 +271,8 @@ func (p *pool) dial() (*carrier, error) {
 			}
 			return nil, down.err
 		}
+		_ = proxy.TuneCarrier(up.conn)
+		_ = proxy.TuneCarrier(down.conn)
 		var err error
 		pc, err = proxy.ClientSplitHandshakeTLS(up.conn, down.conn, p.psk, p.tlsSNI)
 		if err != nil {

@@ -13,10 +13,17 @@ import (
 // receiver can use what has arrived without waiting for the rest.
 // Each frame costs 42 bytes (34 for the chunk, 8 for the smux header).
 const (
-	drsSegment   = 1428 // 1500 - 40 IPv6 - 20 TCP - 12 for timestamps as sent; IPv4 segments are larger
+	drsSegment   = 1388 // 1460 MTU - 40 IPv6 - 20 TCP - 12 timestamps; fits one segment on MTU 1460 paths
 	drsFirst     = drsSegment - 42
 	drsIdleReset = time.Second
 )
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxFramePayload)
+		return &b
+	},
+}
 
 // Relay copies between a local connection and a carrier stream until both directions
 // end. A direction that ends cleanly half-closes where it was going, so the other
@@ -46,7 +53,10 @@ func Relay(local, stream net.Conn) {
 			closeWrite(stream)
 		}
 	}()
-	if _, err := io.Copy(local, stream); err != nil {
+	bufp := relayBufPool.Get().(*[]byte)
+	_, err := io.CopyBuffer(local, stream, *bufp)
+	relayBufPool.Put(bufp)
+	if err != nil {
 		end(err)
 	} else {
 		closeWrite(local)
@@ -69,14 +79,22 @@ func abort(conn net.Conn) {
 }
 
 func copyDRS(dst io.Writer, src io.Reader) error {
-	// The buffer grows with the record-size ramp, so a connection that only ever sends
-	// small records keeps a small one.
-	buf := make([]byte, drsFirst)
+	var small [drsFirst]byte
+	buf := small[:]
+	var pooled *[]byte
+	defer func() {
+		if pooled != nil {
+			relayBufPool.Put(pooled)
+		}
+	}()
 	limit := drsFirst
 	var lastWrite time.Time
 	for {
-		if cap(buf) < limit {
-			buf = make([]byte, min(max(2*cap(buf), limit), maxFramePayload))
+		if len(buf) < limit {
+			if pooled == nil {
+				pooled = relayBufPool.Get().(*[]byte)
+				buf = *pooled
+			}
 		}
 		n, err := src.Read(buf[:limit])
 		if n > 0 {

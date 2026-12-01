@@ -400,18 +400,22 @@ func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub
 
 	hello, c2sNonce, c2sErr := decryptHello(c2sOpen, header, payload)
 	if c2sErr == nil {
-		if !replay.firstSeen(clientSalt, time.Now()) {
-			return nil, ErrReplay
-		}
 		if hello == helloSplitUp {
 			if hub == nil {
 				return nil, errors.New("split carrier not enabled")
+			}
+			if replay.seen(clientSalt) {
+				return nil, ErrReplay
 			}
 			var saltKey [saltSize]byte
 			copy(saltKey[:], clientSalt)
 			downConn, err := hub.pairUp(saltKey, pairTimeout)
 			if err != nil {
 				return nil, err
+			}
+			if !replay.firstSeen(clientSalt, time.Now()) {
+				downConn.Close()
+				return nil, ErrReplay
 			}
 			downConn.SetDeadline(time.Time{})
 			wireConn.SetDeadline(time.Time{})
@@ -430,6 +434,9 @@ func ServerAccept(conn net.Conn, psk []byte, replay *ReplayFilter, hub *SplitHub
 				return nil, err
 			}
 			return c, nil
+		}
+		if !replay.firstSeen(clientSalt, time.Now()) {
+			return nil, ErrReplay
 		}
 
 		c := newConn(wireConn)
@@ -588,6 +595,12 @@ func (c *Conn) OnControl(handle func(cmd byte, body []byte)) {
 func (c *Conn) WriteControl(cmd byte, body []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	var stack [64]byte
+	if 1+len(body) <= len(stack) {
+		stack[0] = cmd
+		copy(stack[1:], body)
+		return c.writeWithPrefix(nil, stack[:1+len(body)], controlFlag)
+	}
 	return c.writeWithPrefix(nil, append([]byte{cmd}, body...), controlFlag)
 }
 
